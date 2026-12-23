@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>F3 Auslesen</title>
+<style>
+:root{color-scheme:light dark}
+body{font:16px -apple-system,sans-serif;margin:0 auto;max-width:520px;padding:16px}
+button{font-size:17px;padding:12px;width:100%;margin:6px 0;border-radius:10px;border:1px solid #888}
+table{width:100%;border-collapse:collapse;margin:12px 0}
+td{padding:8px 4px;border-bottom:1px solid #8884;vertical-align:top}
+td:last-child{text-align:right;font-weight:600}
+small{opacity:.65;font-weight:400}
+#status{padding:10px;border-radius:10px;background:#8882}
+pre{font-size:11px;white-space:pre-wrap;word-break:break-all}
+</style>
+</head>
+<body>
+<h2>Ninebot F3: nur auslesen</h2>
+<p>Segway-App vorher komplett schließen, Roller einschalten.</p>
+<button id="go">Verbinden und auslesen</button>
+<div id="status">Bereit.</div>
+<table id="out"></table>
+<div id="cmp"></div>
+<button id="save" hidden>Diesen Stand als Referenz speichern</button>
+<p><small>Diese Seite liest nur Werte. Beim ersten Koppeln wird ein neues Kopplungspasswort im Roller hinterlegt, die Segway-App muss danach eventuell neu koppeln. Eine frühere Firmware-Änderung lässt sich damit nicht sicher ausschließen.</small></p>
+<details><summary>Protokoll (für Fehlersuche)</summary><pre id="log"></pre></details>
+<script>
+const FW=Uint8Array.from('97CFB802844143DE56002B3B34780A5D'.match(/../g),h=>parseInt(h,16));
+const Z=new Uint8Array(16), BLE=0x04, VCU=0x16;
+const hex=a=>[...a].map(b=>b.toString(16).padStart(2,'0')).join(' ');
+const pad16=a=>{const r=new Uint8Array(16);r.set(a.slice(0,16));return r};
+const cat=(...a)=>Uint8Array.from(a.flatMap(x=>[...x]));
+const xor=(a,b)=>a.map((v,i)=>v^b[i]);
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+
+async function deriveKey(k1,k2){
+  const h=await crypto.subtle.digest('SHA-1',cat(pad16(k1),pad16(k2)));
+  return new Uint8Array(h).slice(0,16);
+}
+// AES-ECB eines Blocks = erster Block von AES-CBC mit IV 0
+async function aes(key,block){
+  const k=await crypto.subtle.importKey('raw',key,'AES-CBC',false,['encrypt']);
+  return new Uint8Array(await crypto.subtle.encrypt({name:'AES-CBC',iv:Z},k,block)).slice(0,16);
+}
+const nonce=(c,auth)=>cat([0,0,c>>8&255,c&255],auth.slice(0,8),[0]);
+
+async function ctr(key,n,data){
+  const out=new Uint8Array(data.length);
+  for(let i=0;i*16<data.length;i++){
+    const ks=await aes(key,cat([1],n,[0,i+1]));
+    data.slice(i*16,i*16+16).forEach((v,j)=>out[i*16+j]=v^ks[j]);
+  }
+  return out;
+}
+async function tag(key,n,head,body){
+  let x=await aes(key,cat([0x59],n,[0,body.length]));
+  x=await aes(key,xor(x,pad16(head)));
+  for(let i=0;i<body.length;i+=16)x=await aes(key,xor(x,pad16(body.slice(i,i+16))));
+  const a0=await aes(key,cat([1],n,[0,0]));
+  return xor(x.slice(0,4),a0.slice(0,4));
+}
+// Modus ohne Zähler (nur erste Nachricht)
+async function plainXor(key,block,data){
+  const ks=await aes(key,block);
+  return data.map((v,i)=>v^ks[i%16]);
+}
+
+const S={key:null,auth:null,counter:1,rx:[],frames:[],writer:null,device:null};
+function log(t){const e=document.getElementById('log');if(e)e.textContent+=t+'\n'}
+function status(t){document.getElementById('status').textContent=t;log(t)}
+
+function onBytes(bytes){
+  S.rx.push(...bytes);
+  for(;;){
+    while(S.rx.length>1&&!(S.rx[0]===0x5A&&S.rx[1]===0xA5))S.rx.shift();
+    if(S.rx.length<3||S.rx.length<S.rx[2]+13)return;
+    S.frames.push(Uint8Array.from(S.rx.splice(0,S.rx[2]+13)));
+  }
+}
+async function send(wire){
+  log('> '+hex(wire));
+  for(let i=0;i<wire.length;i+=20){
+    const part=wire.slice(i,i+20);
+    if(S.writer.writeValueWithoutResponse)await S.writer.writeValueWithoutResponse(part);
+    else await S.writer.writeValue(part);
+    await sleep(15);
+  }
+}
+const frame=(dst,cmd,idx,data)=>cat([0x5A,0xA5,data.length,0x3E,dst,cmd,idx],data);
+
+async function sendSecure(p){
+  const c=++S.counter, n=nonce(c,S.auth), head=p.slice(0,3), body=p.slice(3);
+  await send(cat(head,await ctr(S.key,n,body),await tag(S.key,n,head,body),[c>>8&255,c&255]));
+}
+async function openSecure(w){
+  const c=w[w.length-2]<<8|w[w.length-1];
+  if(!c)return null;
+  const n=nonce(c,S.auth), head=w.slice(0,3), body=await ctr(S.key,n,w.slice(3,-6));
+  const t=await tag(S.key,n,head,body);
+  return hex(t)===hex(w.slice(-6,-2))?body:null; // body: src,dst,cmd,idx,data
+}
+async function waitFor(open,match,ms){
+  const end=Date.now()+ms;
+  while(Date.now()<end){
+    while(S.frames.length){
+      const w=S.frames.shift();log('< '+hex(w));
+      const b=await open(w);
+      if(b&&match(b))return b;
+    }
+    await sleep(30);
+  }
+  return null;
+}
+async function request(dst,cmd,idx,data,rcmd,ms=2000){
+  S.frames=[];
+  await sendSecure(frame(dst,cmd,idx,data));
+  return waitFor(openSecure,b=>b[0]===dst&&b[2]===rcmd&&(rcmd!==4||b[3]===idx),ms);
+}
+
+async function preComm(name){
+  const p=frame(BLE,0x5B,0,[]), body=p.slice(3);
+  const sum=~body.reduce((a,b)=>a+b,0)&0xFFFF;
+  // Die Doku ist bei dieser Konstante nicht eindeutig: Varianten durchprobieren
+  for(const [k2,block] of [[FW,FW],[Z,Z],[FW,Z],[Z,FW]]){
+    const key=await deriveKey(name,k2);
+    for(let t=0;t<2;t++){
+      S.frames=[];
+      await send(cat(p.slice(0,3),await plainXor(key,block,body),[0,0,sum&255,sum>>8,0,0]));
+      const b=await waitFor(async w=>{
+        const d=await plainXor(key,block,w.slice(3,-6));
+        return d[1]===0x3E&&d[2]===0x5B?d:null;
+      },d=>d.length>=34,1500);
+      if(b)return b;
+    }
+  }
+  throw Error('Roller antwortet nicht auf die Anfrage. Aus- und einschalten, Segway-App schließen.');
+}
+
+async function handshake(name,store){
+  const r=await preComm(name);
+  S.auth=r.slice(4,20);
+  const serial=r.slice(20,34), sn=new TextDecoder().decode(serial);
+  S.counter=1;
+  const login=async pwd=>{
+    S.key=await deriveKey(pwd,S.auth);
+    const a=await request(BLE,0x5D,0,serial,0x5D);
+    return a&&a[3]===1;
+  };
+  const saved=store.getItem('pwd_'+sn);
+  if(saved&&r[3]!==0){
+    if(await login(Uint8Array.from(JSON.parse(saved))))return sn;
+    log('Gespeichertes Passwort abgelehnt, kopple neu.');
+  }
+  const pwd=crypto.getRandomValues(new Uint8Array(16));
+  status('Koppeln: jetzt kurz den Power-Knopf am Roller drücken.');
+  const end=Date.now()+60000;
+  let ok=false;
+  while(!ok&&Date.now()<end){
+    S.key=await deriveKey(name,S.auth);
+    const a=await request(BLE,0x5C,0,pwd,0x5C);
+    ok=a&&a[3]===1;
+    if(!ok)await sleep(1000);
+  }
+  if(!ok)throw Error('Kopplung nicht bestätigt (60 s abgelaufen).');
+  if(!await login(pwd))throw Error('Anmeldung abgelehnt.');
+  store.setItem('pwd_'+sn,JSON.stringify([...pwd]));
+  return sn;
+}
+
+async function read(dst,idx,len){
+  for(let t=0;t<2;t++){
+    const b=await request(dst,0x01,idx,[len],0x04,1500);
+    if(b&&b.length>=4+len)return b.slice(4,4+len);
+  }
+  return null;
+}
+const num=d=>d.reduceRight((a,b)=>a*256+b,0);
+const version=d=>{const v=num(d);if(v===0||v===0xFFFF)return null;
+  return (v>>8)+'.'+(v>>4&15).toString(16)+'.'+(v&15).toString(16)};
+
+const FIELDS=[
+  ['Firmware Steuergerät (VCU)',VCU,23,2,'fw'],
+  ['Firmware Motorcontroller',VCU,24,2,'fw'],
+  ['Firmware Akku (BMS)',VCU,25,2,'fw'],
+  ['Firmware Bluetooth',BLE,1,2,'fw'],
+  ['Seriennummer im Steuergerät',VCU,16,14,'text'],
+  ['Kilometerstand (Rohwert)',VCU,98,4,'raw']
+];
+async function readAll(){
+  const res=[];
+  for(const [label,dst,idx,len,type] of FIELDS){
+    status('Lese: '+label);
+    const d=await read(dst,idx,len);
+    let value='keine Antwort';
+    if(d)value=type==='fw'?(version(d)||'kein Wert'):type==='text'?new TextDecoder().decode(d).replace(/\0/g,''):String(num(d));
+    res.push({label,type,value,raw:d?hex(d):''});
+  }
+  return res;
+}
+
+let last=null;
+const el=(tag,text)=>{const e=document.createElement(tag);e.textContent=text;return e};
+function show(sn,res){
+  const t=document.getElementById('out');t.textContent='';
+  for(const r of [{label:'Seriennummer (Bluetooth)',value:sn,raw:''},...res]){
+    const tr=t.insertRow(), a=tr.insertCell(), b=tr.insertCell();
+    a.textContent=r.label;b.textContent=r.value;
+    if(r.raw&&r.type!=='text'){b.appendChild(el('br',''));b.appendChild(el('small',r.raw))}
+  }
+  const c=document.getElementById('cmp');c.textContent='';
+  const own=res.find(r=>r.type==='text');
+  if(own.raw&&own.value!==sn)c.appendChild(el('p','⚠️ Die beiden Seriennummern unterscheiden sich. Möglicherweise wurde ein Bauteil getauscht oder etwas geändert.'));
+  const ref=JSON.parse(localStorage.getItem('ref_'+sn)||'null');
+  if(ref){
+    const diff=res.filter(r=>r.type==='fw'&&r.raw&&ref.v[r.label]&&ref.v[r.label]!==r.value);
+    c.appendChild(el('p',diff.length?'⚠️ Geändert seit '+ref.date+': '+diff.map(r=>r.label+' ('+ref.v[r.label]+' → '+r.value+')').join(', ')
+      :'Keine abweichende Versionsnummer gegenüber der Referenz vom '+ref.date+'.'));
+  }
+  document.getElementById('save').hidden=false;
+}
+
+async function connect(){
+  if(!navigator.bluetooth)throw Error('Kein Web-Bluetooth. Bitte in Bluefy über https öffnen.');
+  const NB='6e400001-0000-0000-006e-696e65626f74', UART='6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+  const dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[NB,UART]});
+  S.device=dev;S.rx=[];S.frames=[];
+  status('Verbinde mit '+dev.name+' ...');
+  const gatt=await dev.gatt.connect();
+  let service,rx;
+  try{service=await gatt.getPrimaryService(NB);rx=NB.replace('0001','0004')}
+  catch(e){service=await gatt.getPrimaryService(UART);rx=UART.replace('0001','0003')}
+  S.writer=await service.getCharacteristic(service.uuid.replace('0001','0002'));
+  const n=await service.getCharacteristic(rx);
+  n.addEventListener('characteristicvaluechanged',e=>{
+    const v=e.target.value;onBytes(new Uint8Array(v.buffer,v.byteOffset,v.byteLength));
+  });
+  await n.startNotifications();
+  await sleep(300);S.rx=[];S.frames=[];
+  return new TextEncoder().encode(dev.name||'');
+}
+
+document.getElementById('go').onclick=async e=>{
+  e.target.disabled=true;
+  try{
+    const name=await connect();
+    const sn=await handshake(name,localStorage);
+    const res=await readAll();
+    last={sn,res};show(sn,res);
+    status('Fertig.');
+  }catch(err){status('Fehler: '+err.message)}
+  finally{if(S.device&&S.device.gatt.connected)S.device.gatt.disconnect();e.target.disabled=false}
+};
+document.getElementById('save').onclick=()=>{
+  const v={};last.res.forEach(r=>{if(r.type==='fw'&&r.raw)v[r.label]=r.value});
+  localStorage.setItem('ref_'+last.sn,JSON.stringify({date:new Date().toLocaleDateString('de-DE'),v}));
+  status('Referenz gespeichert.');
+};
+</script>
+</body>
+</html>
